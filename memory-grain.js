@@ -214,16 +214,64 @@ function boxBlur(data, w, h, radius) {
   return out;
 }
 
-function applyMemoryGrain(preview) {
-  if (!originalImageData) return;
+// 高解像度書き出し用の高速ボックスブラー。
+// boxBlurと同じ結果（窓が画像の外にはみ出す端では、範囲内の画素だけで平均する）を、
+// スライディングウィンドウで計算する。半径が大きくなっても処理時間がほとんど増えない。
+function boxBlurFast(data, w, h, radius) {
+  if (radius < 1) return data;
+  const r = Math.max(1, Math.round(radius));
+  const out = new Uint8ClampedArray(data.length);
+  const temp = new Float32Array(data.length);
 
-  const useData = (preview && previewImageData) ? previewImageData : originalImageData;
+  // 横方向
+  for (let y = 0; y < h; y++) {
+    const row = y * w * 4;
+    let sr=0, sg=0, sb=0, sa=0;
+    const hi0 = Math.min(w - 1, r);
+    for (let sx = 0; sx <= hi0; sx++) {
+      const i = row + sx*4;
+      sr += data[i]; sg += data[i+1]; sb += data[i+2]; sa += data[i+3];
+    }
+    for (let x = 0; x < w; x++) {
+      const count = Math.min(w - 1, x + r) - Math.max(0, x - r) + 1;
+      const oi = row + x*4;
+      temp[oi] = sr/count; temp[oi+1] = sg/count; temp[oi+2] = sb/count; temp[oi+3] = sa/count;
+      const addX = x + r + 1, remX = x - r;
+      if (addX < w) { const i = row + addX*4; sr += data[i]; sg += data[i+1]; sb += data[i+2]; sa += data[i+3]; }
+      if (remX >= 0) { const i = row + remX*4; sr -= data[i]; sg -= data[i+1]; sb -= data[i+2]; sa -= data[i+3]; }
+    }
+  }
+  // 縦方向
+  for (let x = 0; x < w; x++) {
+    let sr=0, sg=0, sb=0, sa=0;
+    const hi0 = Math.min(h - 1, r);
+    for (let sy = 0; sy <= hi0; sy++) {
+      const i = (sy*w+x)*4;
+      sr += temp[i]; sg += temp[i+1]; sb += temp[i+2]; sa += temp[i+3];
+    }
+    for (let y = 0; y < h; y++) {
+      const count = Math.min(h - 1, y + r) - Math.max(0, y - r) + 1;
+      const oi = (y*w+x)*4;
+      out[oi] = sr/count; out[oi+1] = sg/count; out[oi+2] = sb/count; out[oi+3] = sa/count;
+      const addY = y + r + 1, remY = y - r;
+      if (addY < h) { const i = (addY*w+x)*4; sr += temp[i]; sg += temp[i+1]; sb += temp[i+2]; sa += temp[i+3]; }
+      if (remY >= 0) { const i = (remY*w+x)*4; sr -= temp[i]; sg -= temp[i+1]; sb -= temp[i+2]; sa -= temp[i+3]; }
+    }
+  }
+  return out;
+}
+
+// ── フィルター本体（解像度に依存しない関数）
+// radiusScale：基準解像度（画面用キャンバス＝最大幅1200px）に対する横幅の比率。
+//   プレビュー=約0.27／画面表示=1／高解像度書き出し=1より大きい値
+//   1より大きい時だけ、ピクセル単位で決めている長さ（ぼかし・粒の大きさ）をこの比率に合わせる。
+// ※ UNSTABLEの「今回のロール」(applyGeneration)はここでは更新しない（読むだけ）。
+//    高解像度の書き出しでも、画面に出ているのと同じロールで描画するため。更新は applyMemoryGrain 側で行う。
+function renderMemoryGrain(useData, radiusScale) {
   const w = useData.width;
   const h = useData.height;
-  const radiusScale = preview ? (w / outputCanvas.width) : 1;
-
-  // フル解像度の本番描画のたびに「今回のロール」を更新する（UNSTABLE用）
-  if (!preview) applyGeneration++;
+  const px = Math.max(1, radiusScale);
+  const blur = radiusScale > 1 ? boxBlurFast : boxBlur;
 
   let memoryColor = parseInt(memoryColorSlider.value) / 100;
   let bloom = parseInt(bloomSlider.value) / 100;
@@ -287,7 +335,7 @@ function applyMemoryGrain(preview) {
   // ── STEP 2: SOFT EDGE（強化版：最大までかけると輪郭がかなり溶ける）
   if (softEdge > 0.01) {
     const blurRadius = softEdge * 8 * Math.max(radiusScale, 0.35);
-    const blurred = boxBlur(out, w, h, blurRadius);
+    const blurred = blur(out, w, h, blurRadius);
     const mixed = new Uint8ClampedArray(out.length);
     const keepSharp = 1 - softEdge * 0.9;
     for (let i = 0; i < out.length; i += 4) {
@@ -311,8 +359,8 @@ function applyMemoryGrain(preview) {
       highlights[i+2] = out[i+2] * amt;
       highlights[i+3] = 255;
     }
-    const bloomRadius = 4 + bloom * 34 * Math.max(radiusScale, 0.35);
-    const bloomed = boxBlur(highlights, w, h, bloomRadius);
+    const bloomRadius = 4 * px + bloom * 34 * Math.max(radiusScale, 0.35);
+    const bloomed = blur(highlights, w, h, bloomRadius);
     const bloomStrength = Math.min(1, bloom * 1.15);
     for (let i = 0; i < out.length; i += 4) {
       out[i]   = 255 - (255 - out[i])   * (1 - (bloomed[i]/255)   * bloomStrength);
@@ -387,13 +435,51 @@ function applyMemoryGrain(preview) {
   if (grain > 0.01) {
     const grainSeedOffset = 5000;
     const g2 = grain * isoInfo.grainBoost;
-    const lumNoise = new Float32Array(w * h);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        lumNoise[y*w+x] = (pseudoRandom2D(x + grainSeedOffset, y + grainSeedOffset) - 0.5) * 2;
+    let lumNoise;
+    if (px > 1) {
+      // 高解像度：基準解像度の格子でノイズを作って「なじませ」、双線形補間で引き伸ばす。
+      // （画素ごとに独立のノイズを作ると、画面で見た時より粒が細かくなってしまうため）
+      const gw = Math.ceil(w / px) + 1, gh = Math.ceil(h / px) + 1;
+      const gridNoise = new Float32Array(gw * gh);
+      for (let gy = 0; gy < gh; gy++) {
+        for (let gx = 0; gx < gw; gx++) {
+          gridNoise[gy*gw+gx] = (pseudoRandom2D(gx + grainSeedOffset, gy + grainSeedOffset) - 0.5) * 2;
+        }
       }
+      blur121(gridNoise, gw, gh);
+      const xi0 = new Int32Array(w), xi1 = new Int32Array(w), xt = new Float32Array(w);
+      for (let x = 0; x < w; x++) {
+        const fx = Math.max(0, Math.min(gw - 1, (x + 0.5) / px - 0.5));
+        const x0 = Math.floor(fx);
+        xi0[x] = x0; xi1[x] = Math.min(gw - 1, x0 + 1); xt[x] = fx - x0;
+      }
+      lumNoise = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) {
+        const fy = Math.max(0, Math.min(gh - 1, (y + 0.5) / px - 0.5));
+        const y0 = Math.floor(fy), y1 = Math.min(gh - 1, y0 + 1), ty = fy - y0;
+        const r0 = y0 * gw, r1 = y1 * gw;
+        for (let x = 0; x < w; x++) {
+          const tx = xt[x];
+          const top = gridNoise[r0 + xi0[x]] * (1 - tx) + gridNoise[r0 + xi1[x]] * tx;
+          const bot = gridNoise[r1 + xi0[x]] * (1 - tx) + gridNoise[r1 + xi1[x]] * tx;
+          lumNoise[y*w+x] = top * (1 - ty) + bot * ty;
+        }
+      }
+      // 補間で粒のコントラストが少し落ちるので、画面表示と同じ強さに戻す
+      let sg = 0, sl = 0;
+      for (let k = 0; k < gridNoise.length; k++) sg += gridNoise[k] * gridNoise[k];
+      for (let k = 0; k < lumNoise.length; k++) sl += lumNoise[k] * lumNoise[k];
+      const gain = Math.sqrt((sg / gridNoise.length) / Math.max(1e-9, sl / lumNoise.length));
+      for (let k = 0; k < lumNoise.length; k++) lumNoise[k] *= gain;
+    } else {
+      lumNoise = new Float32Array(w * h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          lumNoise[y*w+x] = (pseudoRandom2D(x + grainSeedOffset, y + grainSeedOffset) - 0.5) * 2;
+        }
+      }
+      blur121(lumNoise, w, h); // なじませると振幅が落ちるので、下の係数で補正する
     }
-    blur121(lumNoise, w, h); // なじませると振幅が落ちるので、下の係数で補正する
     const LUM_AMP = 45 * 2.4;
     const CHROMA_AMP = 22;
     for (let y = 0; y < h; y++) {
@@ -402,7 +488,7 @@ function applyMemoryGrain(preview) {
         const lum = out[i]*0.299 + out[i+1]*0.587 + out[i+2]*0.114;
         const wgt = 1 - 0.8 * smoothstep(110, 235, lum);
         const ln = lumNoise[p] * g2 * LUM_AMP * wgt;
-        const cn = (smoothNoise2D(x - grainSeedOffset, y + grainSeedOffset, 3) - 0.5) * 2 * g2 * CHROMA_AMP * wgt;
+        const cn = (smoothNoise2D(x - grainSeedOffset, y + grainSeedOffset, 3 * px) - 0.5) * 2 * g2 * CHROMA_AMP * wgt;
 
         out[i]   = out[i]   + ln + cn;
         out[i+1] = out[i+1] + ln;
@@ -418,7 +504,21 @@ function applyMemoryGrain(preview) {
     }
   }
 
-  const resultData = new ImageData(out, w, h);
+  return new ImageData(out, w, h);
+}
+
+function applyMemoryGrain(preview) {
+  if (!originalImageData) return;
+
+  const useData = (preview && previewImageData) ? previewImageData : originalImageData;
+  const w = useData.width;
+  const h = useData.height;
+  const radiusScale = preview ? (w / outputCanvas.width) : 1;
+
+  // フル解像度の本番描画のたびに「今回のロール」を更新する（UNSTABLE用）
+  if (!preview) applyGeneration++;
+
+  const resultData = renderMemoryGrain(useData, radiusScale);
 
   if (preview && previewImageData) {
     let tempCanvas = applyMemoryGrain._tempCanvas;
@@ -571,29 +671,88 @@ try {
 } catch(e) {}
 
 // ── 保存（iOS対応：オーバーレイ方式。Clair de Luneより移植）
-downloadBtn.addEventListener('click', () => {
-  try {
-    const dataUrl = outputCanvas.toDataURL('image/png');
-    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-                  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// 高解像度での書き出し
+// 画面上のキャンバスは軽さのため最大幅1200pxだが、保存時だけ元写真の解像度（長辺の上限あり）で
+// フィルターをかけ直す。スマホのメモリ対策として上限を設け、失敗したら小さいサイズで再試行する。
+// UNSTABLE（気まぐれモード）は、画面に出ている「今回のロール」をそのまま使う（保存で振り直さない）。
+const EXPORT_MAX_LONG_SIDE = 2400;
+const EXPORT_FALLBACK_LONG_SIDE = 1600;
 
-    if (isIOS) {
-      showSaveOverlay(dataUrl);
-    } else {
-      const link = document.createElement('a');
-      link.download = 'memory-grain-a520.png';
-      link.href = dataUrl;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+function renderExportCanvas(longSide) {
+  const nw = originalImage.naturalWidth || originalImage.width;
+  const nh = originalImage.naturalHeight || originalImage.height;
+  const s = Math.min(1, longSide / Math.max(nw, nh));
+  const ew = Math.max(1, Math.round(nw * s));
+  const eh = Math.max(1, Math.round(nh * s));
+  if (ew <= outputCanvas.width) return null; // 画面用と同じかそれ以下なら、今のキャンバスをそのまま保存
+
+  const c = document.createElement('canvas');
+  c.width = ew; c.height = eh;
+  const cctx = c.getContext('2d');
+  cctx.imageSmoothingEnabled = true;
+  cctx.imageSmoothingQuality = 'high';
+  cctx.drawImage(originalImage, 0, 0, ew, eh);
+  const base = cctx.getImageData(0, 0, ew, eh);
+  const result = renderMemoryGrain(base, ew / originalImageData.width);
+  cctx.putImageData(result, 0, 0);
+  return c;
+}
+
+downloadBtn.addEventListener('click', () => {
+  if (!originalImage) return;
+  // バッジの文言・表示状態を保存して、書き出しが終わったら元に戻す
+  const prevBadgeText = canvasBadge.textContent;
+  const prevBadgeDisplay = canvasBadge.style.display;
+  canvasBadge.textContent = '高解像度で書き出し中… EXPORTING';
+  canvasBadge.style.display = 'block';
+  downloadBtn.disabled = true;
+
+  const finish = () => {
+    canvasBadge.textContent = prevBadgeText;
+    canvasBadge.style.display = prevBadgeDisplay;
+    downloadBtn.disabled = false;
+  };
+
+  // バッジを表示してから重い処理に入る
+  setTimeout(() => {
+    try {
+      let exportCanvas = null;
+      for (const size of [EXPORT_MAX_LONG_SIDE, EXPORT_FALLBACK_LONG_SIDE]) {
+        try { exportCanvas = renderExportCanvas(size); break; }
+        catch (err) { console.warn('書き出しサイズを下げて再試行します:', size, err); exportCanvas = null; }
+      }
+      const target = exportCanvas || outputCanvas;
+
+      target.toBlob((blob) => {
+        finish();
+        if (!blob) {
+          alert('画像の保存に失敗しました。ブラウザを再読み込みしてもう一度お試しください。');
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        if (isIOS) {
+          showSaveOverlay(url);
+        } else {
+          const link = document.createElement('a');
+          link.download = 'memory-grain-a520.png';
+          link.href = url;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        }
+      }, 'image/png');
+    } catch (err) {
+      console.error('PNG保存に失敗しました:', err);
+      finish();
+      alert('画像の保存に失敗しました。ブラウザを再読み込みしてもう一度お試しください。');
     }
-  } catch (err) {
-    console.error('PNG保存に失敗しました:', err);
-    alert('画像の保存に失敗しました。ブラウザを再読み込みしてもう一度お試しください。');
-  }
+  }, 30);
 });
 
-function showSaveOverlay(dataUrl) {
+function showSaveOverlay(imageUrl) {
   const overlay = document.createElement('div');
   overlay.style.cssText = `
     position: fixed; inset: 0; z-index: 9999;
@@ -603,7 +762,7 @@ function showSaveOverlay(dataUrl) {
     padding: 20px; box-sizing: border-box;
   `;
   const img = document.createElement('img');
-  img.src = dataUrl;
+  img.src = imageUrl;
   img.style.cssText = 'max-width: 100%; max-height: 75vh; border-radius: 2px;';
 
   const hint = document.createElement('p');
@@ -618,7 +777,7 @@ function showSaveOverlay(dataUrl) {
     border: 1px solid #666; border-radius: 2px;
     font-family: sans-serif; font-size: 13px; cursor: pointer;
   `;
-  closeBtn.addEventListener('click', () => overlay.remove());
+  closeBtn.addEventListener('click', () => { overlay.remove(); if (imageUrl.startsWith('blob:')) URL.revokeObjectURL(imageUrl); });
 
   overlay.appendChild(img);
   overlay.appendChild(hint);
